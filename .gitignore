@@ -1,0 +1,12 @@
+# Secrets
+.env
+# Virtual environment
+.venv/
+venv/
+# Python
+__pyache__/
+*.pyc
+#macOS
+.DS_Store
+#Streamlit Secrets
+.streamlit/secrets.toml
