@@ -35,23 +35,26 @@ Write a clear, well-structured summary of the key points in this material.
 """
 
 
-def quiz_prompt(context: str, num_questions: int = 5) -> str:
+def quiz_bank_prompt(context: str, num_questions: int = 30) -> str:
+    """Ask the model to return a JSON array of questions."""
     return f"""Study material:
 \"\"\"
 {context}
 \"\"\"
 
-Create {num_questions} quiz questions based on the material above.
+Create exactly {num_questions} multiple-choice quiz questions based ONLY on the material above.
 
-Format exactly like this for each question:
+Return a valid JSON array. Each item must have this exact structure:
+{{
+  "question": "The question text?",
+  "options": ["Option A text", "Option B text", "Option C text", "Option D text"],
+  "answer": 0,
+  "explanation": "Short explanation of the correct answer."
+}}
 
-**Q1.** Question text here?
-A) Option A
-B) Option B
-C) Option C
-D) Option D
-**Answer:** X
-**Explanation:** One short sentence.
-
-Make the questions test understanding, not just memorization. Mix difficulty.
+Rules:
+- "answer" is the index of the correct option (0, 1, 2, or 3)
+- Questions must test understanding, not just copying sentences
+- Mix easy and medium difficulty
+- Do not include any text outside the JSON array
 """
