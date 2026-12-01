@@ -50,6 +50,7 @@ if "quiz_finished" not in st.session_state:
     st.session_state.quiz_finished = False
 
 
+
 def _normalize_question(item):
     """Validate and normalize one question object. Returns None if invalid."""
     if not isinstance(item, dict):
@@ -88,17 +89,77 @@ def _normalize_question(item):
     }
 
 
+def _parse_text_format(raw: str) -> list:
+    """Parse the simple Q:/A)/ANSWER:/EXPLAIN: format."""
+    cleaned = []
+    # Split on lines that start a new question
+    blocks = re.split(r"(?=^Q:)", raw, flags=re.MULTILINE)
+    for block in blocks:
+        block = block.strip()
+        if not block.startswith("Q:"):
+            continue
+        q_match = re.search(r"^Q:\s*(.+?)(?=\n[A-D]\)|\nANSWER:|$)", block, re.DOTALL | re.MULTILINE)
+        if not q_match:
+            # simpler
+            q_match = re.search(r"^Q:\s*(.+)", block, re.MULTILINE)
+        if not q_match:
+            continue
+        question = q_match.group(1).strip()
+
+        opts = []
+        for letter in "ABCD":
+            m = re.search(rf"^{letter}\)\s*(.+)$", block, re.MULTILINE)
+            if m:
+                opts.append(m.group(1).strip())
+        if len(opts) < 2:
+            continue
+        while len(opts) < 4:
+            opts.append("N/A")
+
+        ans_match = re.search(r"^ANSWER:\s*([A-Da-d0-3])", block, re.MULTILINE)
+        if not ans_match:
+            continue
+        ans_raw = ans_match.group(1).upper()
+        if ans_raw in "ABCD":
+            ans = ord(ans_raw) - 65
+        else:
+            try:
+                ans = int(ans_raw)
+            except Exception:
+                continue
+        if not (0 <= ans <= 3):
+            continue
+
+        exp_match = re.search(r"^EXPLAIN:\s*(.+)$", block, re.MULTILINE)
+        exp = exp_match.group(1).strip() if exp_match else ""
+
+        cleaned.append({
+            "question": question,
+            "options": opts[:4],
+            "answer": ans,
+            "explanation": exp,
+        })
+    return cleaned
+
+
 def parse_question_bank(raw: str) -> list:
     """
     Extract questions from LLM response.
-    Handles full JSON arrays AND truncated arrays (common with free APIs).
+    Supports:
+      1) Simple text format (Q: / A) / ANSWER: / EXPLAIN:)
+      2) JSON array (full or truncated)
     """
     if not raw or not isinstance(raw, str):
         return []
 
+    # Prefer text format first (more robust)
+    text_qs = _parse_text_format(raw)
+    if len(text_qs) >= 3:
+        return text_qs
+
     cleaned = []
 
-    # 1) Try a complete JSON array
+    # JSON full array
     fence = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", raw, re.IGNORECASE)
     candidate = fence.group(1) if fence else None
     if not candidate:
@@ -120,8 +181,7 @@ def parse_question_bank(raw: str) -> list:
             except Exception:
                 pass
 
-    # 2) Truncated response: extract every complete {...} object that has "question"
-    #    This recovers the good questions even when the array is cut off mid-way.
+    # Truncated JSON objects
     for obj_str in re.findall(r"\{(?:[^{}]|\{[^{}]*\})*\}", raw):
         if '"question"' not in obj_str and "'question'" not in obj_str:
             continue
@@ -134,10 +194,11 @@ def parse_question_bank(raw: str) -> list:
         except Exception:
             continue
 
-    # Deduplicate by question text
+    # Merge with any text-format questions we found
+    all_qs = text_qs + cleaned
     seen = set()
     unique = []
-    for q in cleaned:
+    for q in all_qs:
         key = q["question"][:100]
         if key not in seen:
             seen.add(key)
@@ -182,13 +243,19 @@ with st.sidebar:
     with tab1:
         uploaded = st.file_uploader("Choose a PDF", type=["pdf"])
         if uploaded is not None:
-            with st.spinner("Reading PDF..."):
-                text = extract_text_from_pdf(uploaded.read())
-                st.session_state.document_text = text
-                st.session_state.chat_history = []
-                st.session_state.question_bank = []
-                reset_quiz_state()
-            st.success(f"Loaded ({len(text):,} characters)")
+            # Only process when a NEW file is selected (avoid resetting quiz on every rerun)
+            file_id = f"{uploaded.name}-{uploaded.size}"
+            if st.session_state.get("_last_pdf_id") != file_id:
+                with st.spinner("Reading PDF..."):
+                    text = extract_text_from_pdf(uploaded.read())
+                    st.session_state.document_text = text
+                    st.session_state.chat_history = []
+                    st.session_state.question_bank = []
+                    reset_quiz_state()
+                    st.session_state._last_pdf_id = file_id
+                st.success(f"Loaded ({len(text):,} characters)")
+            else:
+                st.caption(f"Using: {uploaded.name}")
 
     with tab2:
         pasted = st.text_area("Paste notes or lecture text", height=180, placeholder="Paste your notes here...")
@@ -254,7 +321,7 @@ if not st.session_state.quiz_active and not st.session_state.quiz_finished:
     if do_quiz:
         with st.spinner("Building question bank (this may take 20–45 seconds)..."):
             # 20 questions is more reliable on sparse slide decks
-            prompt = quiz_bank_prompt(context, num_questions=15)
+            prompt = quiz_bank_prompt(context, num_questions=12)
             raw = ask_llm(prompt, SYSTEM)
             bank = parse_question_bank(raw)
 
@@ -277,41 +344,49 @@ if not st.session_state.quiz_active and not st.session_state.quiz_finished:
 
 # Interactive Quiz
 if st.session_state.quiz_active and not st.session_state.quiz_finished:
-    questions = st.session_state.quiz_questions
+    questions = st.session_state.quiz_questions or []
     idx = st.session_state.quiz_index
     total = len(questions)
-    q = questions[idx]
 
-    st.subheader(f"Question {idx + 1} of {total}")
-    st.progress(idx / total if total else 0)
-    st.markdown(f"### {q['question']}")
-
-    choice = st.radio(
-        "Select your answer:",
-        options=list(range(4)),
-        format_func=lambda i: f"{chr(65 + i)}) {q['options'][i]}",
-        key=f"quiz_q_{idx}",
-        index=None,
-    )
-
-    if st.button("Submit Answer", type="primary", disabled=choice is None):
-        correct = choice == q["answer"]
-        st.session_state.quiz_answers.append((choice, q["answer"]))
-        if correct:
-            st.session_state.quiz_score += 1
-            st.success(f"✅ Correct! {q['explanation']}")
-        else:
-            letter = chr(65 + q["answer"])
-            st.error(f"❌ Incorrect. Correct answer: **{letter}) {q['options'][q['answer']]}**")
-            if q["explanation"]:
-                st.info(q["explanation"])
-
-        if idx + 1 < total:
-            st.session_state.quiz_index += 1
+    if total == 0 or idx >= total:
+        st.warning("Quiz has no questions. Please generate again.")
+        if st.button("Back to main"):
+            reset_quiz_state()
             st.rerun()
-        else:
-            st.session_state.quiz_finished = True
-            st.session_state.quiz_active = False
+    else:
+        q = questions[idx]
+
+        st.subheader(f"Question {idx + 1} of {total}")
+        st.progress(idx / total)
+        st.markdown(f"### {q['question']}")
+
+        choice = st.radio(
+            "Select your answer:",
+            options=list(range(4)),
+            format_func=lambda i: f"{chr(65 + i)}) {q['options'][i]}",
+            key=f"quiz_q_{idx}",
+            index=None,
+        )
+
+        submitted = st.button("Submit Answer", type="primary", disabled=choice is None, key=f"submit_{idx}")
+
+        if submitted and choice is not None:
+            correct = choice == q["answer"]
+            st.session_state.quiz_answers.append((choice, q["answer"]))
+            if correct:
+                st.session_state.quiz_score += 1
+                st.success(f"✅ Correct! {q['explanation']}")
+            else:
+                letter = chr(65 + q["answer"])
+                st.error(f"❌ Incorrect. Correct answer: **{letter}) {q['options'][q['answer']]}**")
+                if q["explanation"]:
+                    st.info(q["explanation"])
+
+            if idx + 1 < total:
+                st.session_state.quiz_index += 1
+            else:
+                st.session_state.quiz_finished = True
+                st.session_state.quiz_active = False
             st.rerun()
 
 # Results
