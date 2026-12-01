@@ -50,73 +50,99 @@ if "quiz_finished" not in st.session_state:
     st.session_state.quiz_finished = False
 
 
+def _normalize_question(item):
+    """Validate and normalize one question object. Returns None if invalid."""
+    if not isinstance(item, dict):
+        return None
+    q = item.get("question")
+    opts = item.get("options")
+    ans = item.get("answer")
+    exp = item.get("explanation", "")
+
+    if not isinstance(q, str) or not q.strip():
+        return None
+    if not isinstance(opts, list) or len(opts) < 2:
+        return None
+
+    opts = [str(o).strip() for o in opts][:4]
+    while len(opts) < 4:
+        opts.append("N/A")
+
+    if isinstance(ans, str):
+        ans = ans.strip().upper()
+        if ans in ("A", "B", "C", "D"):
+            ans = ord(ans) - 65
+        else:
+            try:
+                ans = int(ans)
+            except Exception:
+                return None
+    if not isinstance(ans, int) or not (0 <= ans <= 3):
+        return None
+
+    return {
+        "question": q.strip(),
+        "options": opts,
+        "answer": ans,
+        "explanation": str(exp).strip() if exp else "",
+    }
+
+
 def parse_question_bank(raw: str) -> list:
-    """Extract a JSON array of questions from the LLM response. More tolerant."""
+    """
+    Extract questions from LLM response.
+    Handles full JSON arrays AND truncated arrays (common with free APIs).
+    """
     if not raw or not isinstance(raw, str):
         return []
 
-    # Prefer fenced JSON if present
-    fence = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", raw, re.IGNORECASE)
-    if fence:
-        candidate = fence.group(1)
-    else:
-        match = re.search(r"\[[\s\S]*\]", raw)
-        if not match:
-            return []
-        candidate = match.group(0)
-
-    try:
-        data = json.loads(candidate)
-    except Exception:
-        # Last resort: try to fix common trailing commas
-        try:
-            fixed = re.sub(r",\s*([}\]])", r"\1", candidate)
-            data = json.loads(fixed)
-        except Exception:
-            return []
-
-    if not isinstance(data, list):
-        return []
-
     cleaned = []
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        q = item.get("question")
-        opts = item.get("options")
-        ans = item.get("answer")
-        exp = item.get("explanation", "")
 
-        if not isinstance(q, str) or not q.strip():
+    # 1) Try a complete JSON array
+    fence = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", raw, re.IGNORECASE)
+    candidate = fence.group(1) if fence else None
+    if not candidate:
+        match = re.search(r"\[[\s\S]*\]", raw)
+        if match:
+            candidate = match.group(0)
+
+    if candidate:
+        for attempt in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                data = json.loads(attempt)
+                if isinstance(data, list):
+                    for item in data:
+                        norm = _normalize_question(item)
+                        if norm:
+                            cleaned.append(norm)
+                    if cleaned:
+                        return cleaned
+            except Exception:
+                pass
+
+    # 2) Truncated response: extract every complete {...} object that has "question"
+    #    This recovers the good questions even when the array is cut off mid-way.
+    for obj_str in re.findall(r"\{(?:[^{}]|\{[^{}]*\})*\}", raw):
+        if '"question"' not in obj_str and "'question'" not in obj_str:
             continue
-        if not isinstance(opts, list) or len(opts) < 2:
+        try:
+            fixed = re.sub(r",\s*}", "}", obj_str)
+            item = json.loads(fixed)
+            norm = _normalize_question(item)
+            if norm:
+                cleaned.append(norm)
+        except Exception:
             continue
 
-        # Normalize to exactly 4 options
-        opts = [str(o).strip() for o in opts][:4]
-        while len(opts) < 4:
-            opts.append("N/A")
-
-        # Accept answer as int or letter
-        if isinstance(ans, str):
-            ans = ans.strip().upper()
-            if ans in ("A", "B", "C", "D"):
-                ans = ord(ans) - 65
-            else:
-                try:
-                    ans = int(ans)
-                except Exception:
-                    continue
-        if not isinstance(ans, int) or not (0 <= ans <= 3):
-            continue
-
-        cleaned.append({
-            "question": q.strip(),
-            "options": opts,
-            "answer": ans,
-            "explanation": str(exp).strip() if exp else "",
-        })
-    return cleaned
+    # Deduplicate by question text
+    seen = set()
+    unique = []
+    for q in cleaned:
+        key = q["question"][:100]
+        if key not in seen:
+            seen.add(key)
+            unique.append(q)
+    return unique
 
 
 def start_new_quiz():
@@ -228,7 +254,7 @@ if not st.session_state.quiz_active and not st.session_state.quiz_finished:
     if do_quiz:
         with st.spinner("Building question bank (this may take 20–45 seconds)..."):
             # 20 questions is more reliable on sparse slide decks
-            prompt = quiz_bank_prompt(context, num_questions=20)
+            prompt = quiz_bank_prompt(context, num_questions=15)
             raw = ask_llm(prompt, SYSTEM)
             bank = parse_question_bank(raw)
 

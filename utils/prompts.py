@@ -35,8 +35,8 @@ Write a clear, well-structured summary of the key points in this material.
 """
 
 
-def quiz_bank_prompt(context: str, num_questions: int = 20) -> str:
-    """Ask the model to return a JSON array of questions. More forgiving prompt."""
+def quiz_bank_prompt(context: str, num_questions: int = 15) -> str:
+    """Ask the model to return a JSON array of questions. Kept short to avoid truncation."""
     return f"""Based on the study material below, create {num_questions} multiple-choice quiz questions.
 
 STUDY MATERIAL:
@@ -44,19 +44,13 @@ STUDY MATERIAL:
 {context}
 \"\"\"
 
-IMPORTANT INSTRUCTIONS:
-1. Return ONLY a valid JSON array. No other text before or after.
-2. Each question object must look exactly like this:
-{{
-  "question": "Clear question text?",
-  "options": ["First option", "Second option", "Third option", "Fourth option"],
-  "answer": 0,
-  "explanation": "Brief reason why this is correct."
-}}
-3. "answer" must be 0, 1, 2, or 3 (the index of the correct option).
-4. Base every question on facts from the material (names, dates, doctrines, events, Bible references).
-5. Make questions useful for a student revising this content.
-6. Prefer concrete facts (who, when, what doctrine, what happened) over vague questions.
+RULES:
+1. Return ONLY a valid JSON array. Nothing else.
+2. Each item must be:
+{{"question":"...?","options":["A text","B text","C text","D text"],"answer":0,"explanation":"Short reason."}}
+3. "answer" is 0, 1, 2, or 3.
+4. Use concrete facts from the material (names, dates, doctrines, events).
+5. Keep explanations under 15 words so the response is not cut off.
 
-Return the JSON array now:
+JSON array:
 """
