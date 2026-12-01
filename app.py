@@ -14,14 +14,13 @@ from utils.prompts import SYSTEM, qa_prompt, summary_prompt, quiz_prompt
 st.set_page_config(
     page_title="StudyMate",
     page_icon="📚",
-    layout="centered",
+    layout="wide",
     initial_sidebar_state="expanded",
 )
 
 st.markdown("""
 <style>
-    .stApp { max-width: 860px; margin: 0 auto; }
-    .block-container { padding-top: 1.5rem; }
+    .block-container { padding-top: 1.5rem; padding-left: 2rem; padding-right: 2rem; }
 </style>
 """, unsafe_allow_html=True)
 
