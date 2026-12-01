@@ -9,7 +9,7 @@ Built for **Build Your First AI App 2026** (Yasir Insights).
 - Upload PDF or paste lecture notes
 - Ask questions about the content
 - One-click summary
-- Auto-generate 5-question quizzes
+- Auto-generate 10-question quizzes from a 30 question bank
 - Clean Streamlit interface
 - Works with free LLMs (Groq recommended)
 
