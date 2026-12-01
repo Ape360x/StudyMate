@@ -35,26 +35,28 @@ Write a clear, well-structured summary of the key points in this material.
 """
 
 
-def quiz_bank_prompt(context: str, num_questions: int = 30) -> str:
-    """Ask the model to return a JSON array of questions."""
-    return f"""Study material:
+def quiz_bank_prompt(context: str, num_questions: int = 20) -> str:
+    """Ask the model to return a JSON array of questions. More forgiving prompt."""
+    return f"""Based on the study material below, create {num_questions} multiple-choice quiz questions.
+
+STUDY MATERIAL:
 \"\"\"
 {context}
 \"\"\"
 
-Create exactly {num_questions} multiple-choice quiz questions based ONLY on the material above.
-
-Return a valid JSON array. Each item must have this exact structure:
+IMPORTANT INSTRUCTIONS:
+1. Return ONLY a valid JSON array. No other text before or after.
+2. Each question object must look exactly like this:
 {{
-  "question": "The question text?",
-  "options": ["Option A text", "Option B text", "Option C text", "Option D text"],
+  "question": "Clear question text?",
+  "options": ["First option", "Second option", "Third option", "Fourth option"],
   "answer": 0,
-  "explanation": "Short explanation of the correct answer."
+  "explanation": "Brief reason why this is correct."
 }}
+3. "answer" must be 0, 1, 2, or 3 (the index of the correct option).
+4. Base every question on facts from the material (names, dates, doctrines, events, Bible references).
+5. Make questions useful for a student revising this content.
+6. Prefer concrete facts (who, when, what doctrine, what happened) over vague questions.
 
-Rules:
-- "answer" is the index of the correct option (0, 1, 2, or 3)
-- Questions must test understanding, not just copying sentences
-- Mix easy and medium difficulty
-- Do not include any text outside the JSON array
+Return the JSON array now:
 """

@@ -51,44 +51,79 @@ if "quiz_finished" not in st.session_state:
 
 
 def parse_question_bank(raw: str) -> list:
-    """Extract a JSON array of questions from the LLM response."""
-    match = re.search(r"\[[\s\S]*\]", raw)
-    if not match:
+    """Extract a JSON array of questions from the LLM response. More tolerant."""
+    if not raw or not isinstance(raw, str):
         return []
-    try:
-        data = json.loads(match.group(0))
-        if not isinstance(data, list):
+
+    # Prefer fenced JSON if present
+    fence = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", raw, re.IGNORECASE)
+    if fence:
+        candidate = fence.group(1)
+    else:
+        match = re.search(r"\[[\s\S]*\]", raw)
+        if not match:
             return []
-        cleaned = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            q = item.get("question")
-            opts = item.get("options")
-            ans = item.get("answer")
-            exp = item.get("explanation", "")
-            if (
-                isinstance(q, str)
-                and isinstance(opts, list)
-                and len(opts) == 4
-                and isinstance(ans, int)
-                and 0 <= ans <= 3
-            ):
-                cleaned.append({
-                    "question": q.strip(),
-                    "options": [str(o).strip() for o in opts],
-                    "answer": ans,
-                    "explanation": str(exp).strip(),
-                })
-        return cleaned
+        candidate = match.group(0)
+
+    try:
+        data = json.loads(candidate)
     except Exception:
+        # Last resort: try to fix common trailing commas
+        try:
+            fixed = re.sub(r",\s*([}\]])", r"\1", candidate)
+            data = json.loads(fixed)
+        except Exception:
+            return []
+
+    if not isinstance(data, list):
         return []
+
+    cleaned = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        q = item.get("question")
+        opts = item.get("options")
+        ans = item.get("answer")
+        exp = item.get("explanation", "")
+
+        if not isinstance(q, str) or not q.strip():
+            continue
+        if not isinstance(opts, list) or len(opts) < 2:
+            continue
+
+        # Normalize to exactly 4 options
+        opts = [str(o).strip() for o in opts][:4]
+        while len(opts) < 4:
+            opts.append("N/A")
+
+        # Accept answer as int or letter
+        if isinstance(ans, str):
+            ans = ans.strip().upper()
+            if ans in ("A", "B", "C", "D"):
+                ans = ord(ans) - 65
+            else:
+                try:
+                    ans = int(ans)
+                except Exception:
+                    continue
+        if not isinstance(ans, int) or not (0 <= ans <= 3):
+            continue
+
+        cleaned.append({
+            "question": q.strip(),
+            "options": opts,
+            "answer": ans,
+            "explanation": str(exp).strip() if exp else "",
+        })
+    return cleaned
 
 
 def start_new_quiz():
     bank = st.session_state.question_bank
     if len(bank) < 1:
         return False
+    # Prefer 10 questions, but accept fewer if the bank is small
     count = min(10, len(bank))
     st.session_state.quiz_questions = random.sample(bank, count)
     st.session_state.quiz_index = 0
@@ -191,17 +226,27 @@ if not st.session_state.quiz_active and not st.session_state.quiz_finished:
             st.session_state.chat_history.append(("📝 Summary", answer))
 
     if do_quiz:
-        with st.spinner("Building question bank (20–40 seconds)..."):
-            prompt = quiz_bank_prompt(context, num_questions=30)
+        with st.spinner("Building question bank (this may take 20–45 seconds)..."):
+            # 20 questions is more reliable on sparse slide decks
+            prompt = quiz_bank_prompt(context, num_questions=20)
             raw = ask_llm(prompt, SYSTEM)
             bank = parse_question_bank(raw)
 
-            if len(bank) < 5:
-                st.error("Could not generate enough good questions. Try again or use a longer document.")
+            if len(bank) < 3:
+                st.error(
+                    "Could not generate enough good questions from this document.\n\n"
+                    "Possible reasons:\n"
+                    "- The PDF is mostly slides with very little text\n"
+                    "- The AI returned invalid formatting\n"
+                    "- API key / rate limit issue\n\n"
+                    "Try: click the button again, or paste the key notes as text instead of the PDF."
+                )
+                with st.expander("Debug – raw AI response"):
+                    st.code(raw[:3000] if raw else "(empty response)")
             else:
                 st.session_state.question_bank = bank
                 if start_new_quiz():
-                    st.success(f"Question bank ready ({len(bank)} questions). Starting quiz…")
+                    st.success(f"Question bank ready ({len(bank)} questions). Starting quiz with 10 random ones…")
                     st.rerun()
 
 # Interactive Quiz

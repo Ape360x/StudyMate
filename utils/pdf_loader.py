@@ -29,7 +29,7 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
         return f"Error reading PDF: {e}"
 
 
-def truncate_text(text: str, max_chars: int = 12000) -> str:
+def truncate_text(text: str, max_chars: int = 20000) -> str:
     """Keep the prompt under typical context limits for free models."""
     if len(text) <= max_chars:
         return text
