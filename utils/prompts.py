@@ -35,22 +35,40 @@ Write a clear, well-structured summary of the key points in this material.
 """
 
 
-def quiz_bank_prompt(context: str, num_questions: int = 15) -> str:
-    """Ask the model to return a JSON array of questions. Kept short to avoid truncation."""
-    return f"""Based on the study material below, create {num_questions} multiple-choice quiz questions.
+def quiz_bank_prompt(context: str, num_questions: int = 12, avoid_questions=None) -> str:
+    """Text format batch prompt. Optionally avoid repeating earlier questions."""
+    avoid_block = ""
+    if avoid_questions:
+        samples = avoid_questions[:25]
+        listed = "\n".join(f"- {q}" for q in samples)
+        avoid_block = f"""
 
+Do NOT repeat or rephrase these existing questions:
+{listed}
+Write NEW questions on different facts or angles from the material.
+"""
+
+    return f"""Based on the study material below, create {num_questions} multiple-choice quiz questions.
+{avoid_block}
 STUDY MATERIAL:
 \"\"\"
 {context}
 \"\"\"
 
-RULES:
-1. Return ONLY a valid JSON array. Nothing else.
-2. Each item must be:
-{{"question":"...?","options":["A text","B text","C text","D text"],"answer":0,"explanation":"Short reason."}}
-3. "answer" is 0, 1, 2, or 3.
-4. Use concrete facts from the material (names, dates, doctrines, events).
-5. Keep explanations under 15 words so the response is not cut off.
+Use this EXACT format for every question (no JSON):
 
-JSON array:
+Q: The question text here?
+A) First option
+B) Second option
+C) Third option
+D) Fourth option
+ANSWER: B
+EXPLAIN: Short reason (under 12 words).
+
+Rules:
+- Base questions only on facts in the material (names, dates, doctrines, events).
+- ANSWER must be A, B, C, or D.
+- Put a blank line between questions.
+- Do not number the questions.
+- Prefer variety: who / when / what doctrine / what happened / which place.
 """

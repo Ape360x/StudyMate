@@ -65,7 +65,7 @@ def _call_openai(prompt: str, system: str = "") -> Optional[str]:
         messages.append({"role": "user", "content": prompt})
 
         resp = client.chat.completions.create(
-            model="openai/gpt-oss-120b",
+            model="gpt-4o-mini",
             messages=messages,
             temperature=0.4,
             max_tokens=2048,
