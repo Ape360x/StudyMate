@@ -7,7 +7,7 @@ import streamlit as st
 import json
 import random
 import re
-from utils.pdf_loader import extract_text_from_pdf, truncate_text
+from utils.pdf_loader import extract_text_from_pdf, truncate_text, chunk_text
 from utils.llm import ask_llm
 from utils.prompts import SYSTEM, qa_prompt, summary_prompt, quiz_bank_prompt
 
@@ -219,6 +219,39 @@ def reset_quiz_state():
     st.session_state.quiz_finished = False
 
 
+
+def split_materials_by_file(full_text: str, file_names: list) -> list[tuple[str, str]]:
+    """
+    Split combined document into (label, text) parts.
+    Uses --- File: name --- markers when present.
+    """
+    import re as _re
+    text = full_text or ""
+    parts = _re.split(r"\n*--- File: (.+?) ---\n*", text)
+    # parts[0] may be preamble; then name, body, name, body...
+    result = []
+    if len(parts) >= 3:
+        i = 1
+        while i + 1 < len(parts):
+            name = parts[i].strip()
+            body = parts[i + 1].strip()
+            if body:
+                result.append((name, body))
+            i += 2
+        # leftover preamble with content
+        if parts[0].strip() and not result:
+            result.append(("Notes", parts[0].strip()))
+        elif parts[0].strip():
+            result.insert(0, ("Other notes", parts[0].strip()))
+    else:
+        # No markers: one block, or split pasted + files poorly — single detailed summary
+        label = ", ".join(file_names) if file_names else "All materials"
+        if text.strip():
+            result.append((label, text.strip()))
+    return result
+
+
+
 def target_bank_size(doc_text: str) -> int:
     """Aim for a large bank; cap at 100."""
     n = len(doc_text or "")
@@ -231,35 +264,57 @@ def target_bank_size(doc_text: str) -> int:
     return 100
 
 
-def build_question_bank(context: str, target: int, progress_callback=None):
-    """Build bank in batches of 12 to avoid truncation. Cap 100."""
-    BATCH = 12
+def build_question_bank(full_text: str, target: int, progress_callback=None):
+    """
+    Build bank in small batches using rotating document chunks.
+    Stays under Groq free-tier token limits while covering all files.
+    """
+    BATCH = 8
     bank = []
     debugs = []
-    max_rounds = min(12, max(1, (target + BATCH - 1) // BATCH))
+    chunks = chunk_text(full_text, chunk_size=10000, overlap=400)
+    if not chunks:
+        return [], []
+
+    max_rounds = min(18, max(4, (target + BATCH - 1) // BATCH + 3))
+    empty_streak = 0
 
     for round_i in range(max_rounds):
         if len(bank) >= target:
             break
         need = min(BATCH, target - len(bank))
-        avoid = [q["question"] for q in bank] if bank else None
+        # Rotate through material so all uploaded files contribute
+        piece = chunks[round_i % len(chunks)]
+        avoid = [q["question"] for q in bank[-30:]] if bank else None
         if progress_callback:
             progress_callback(round_i + 1, max_rounds, len(bank), target)
 
-        prompt = quiz_bank_prompt(context, num_questions=need, avoid_questions=avoid)
+        prompt = quiz_bank_prompt(piece, num_questions=need, avoid_questions=avoid)
         raw = ask_llm(prompt, SYSTEM)
         debugs.append(raw or "")
-        batch = parse_question_bank(raw)
 
+        if not raw or raw.startswith("⚠️"):
+            empty_streak += 1
+            if empty_streak >= 4:
+                break
+            continue
+
+        batch = parse_question_bank(raw)
         existing = {q["question"][:100].lower() for q in bank}
+        added = 0
         for q in batch:
             key = q["question"][:100].lower()
             if key not in existing:
                 existing.add(key)
                 bank.append(q)
+                added += 1
 
-        if len(batch) < 2 and round_i > 0:
-            break
+        if added == 0:
+            empty_streak += 1
+            if empty_streak >= 4:
+                break
+        else:
+            empty_streak = 0
 
     return bank[:100], debugs
 
@@ -382,7 +437,9 @@ if not st.session_state.document_text:
     st.info("👈 Add at least one PDF or paste notes in the sidebar to get started.")
     st.stop()
 
-context = truncate_text(st.session_state.document_text)
+# Keep under Groq free tier ~8k TPM (request was ~12k and failed)
+context = truncate_text(st.session_state.document_text, max_chars=12000)
+summary_context = truncate_text(st.session_state.document_text, max_chars=12000)
 
 # Action buttons
 if not st.session_state.quiz_active and not st.session_state.quiz_finished:
@@ -399,10 +456,44 @@ if not st.session_state.quiz_active and not st.session_state.quiz_finished:
         st.session_state.chat_history = []
         st.rerun()
 
+    if st.session_state.question_bank and len(st.session_state.question_bank) < 100:
+        if st.button("➕ Expand question bank (add more questions)", use_container_width=True):
+            target = min(100, max(70, len(st.session_state.question_bank) + 40))
+            status = st.empty()
+            def _progress2(round_i, max_rounds, have, tgt):
+                status.info(f"Expanding bank… batch {round_i}/{max_rounds} — {have}/{tgt}")
+            more, _debugs = build_question_bank(st.session_state.document_text, target, progress_callback=_progress2)
+            existing = {q["question"][:100].lower() for q in st.session_state.question_bank}
+            for q in more:
+                key = q["question"][:100].lower()
+                if key not in existing:
+                    existing.add(key)
+                    st.session_state.question_bank.append(q)
+            st.session_state.question_bank = st.session_state.question_bank[:100]
+            status.empty()
+            st.success(f"Bank now has **{len(st.session_state.question_bank)}** questions.")
+            st.rerun()
+
     if do_summary:
-        with st.spinner("Creating summary…"):
-            answer = ask_llm(summary_prompt(context), SYSTEM)
-            st.session_state.chat_history.append(("📝 Summary", answer))
+        with st.spinner("Creating detailed summaries for each file (this may take a minute)…"):
+            sections = split_materials_by_file(
+                st.session_state.document_text,
+                st.session_state.file_names,
+            )
+            if not sections:
+                st.warning("No material to summarize.")
+            else:
+                blocks = []
+                status = st.empty()
+                for i, (label, body) in enumerate(sections, 1):
+                    status.info(f"Summarizing file {i}/{len(sections)}: {label}")
+                    # stay under Groq free token limit per request
+                    piece = truncate_text(body, max_chars=12000)
+                    part = ask_llm(summary_prompt(piece, source_label=label), SYSTEM)
+                    blocks.append(f"### 📄 {label}\n\n{part}")
+                status.empty()
+                answer = "\n\n---\n\n".join(blocks)
+                st.session_state.chat_history.append(("📝 Summary", answer))
 
     if do_quiz:
         target = target_bank_size(st.session_state.document_text)
@@ -426,7 +517,7 @@ if not st.session_state.quiz_active and not st.session_state.quiz_finished:
             debugs = []
             status.empty()
         else:
-            bank, debugs = build_question_bank(context, target, progress_callback=_progress)
+            bank, debugs = build_question_bank(st.session_state.document_text, target, progress_callback=_progress)
 
         if len(bank) < 5:
             status.empty()
@@ -442,10 +533,19 @@ if not st.session_state.quiz_active and not st.session_state.quiz_finished:
             st.session_state.question_bank = bank
             status.empty()
             if start_new_quiz(st.session_state.quiz_length):
-                st.success(
-                    f"Bank ready: **{len(bank)}** questions · "
-                    f"**{st.session_state.exam_mode}**: {len(st.session_state.quiz_questions)} questions starting now."
-                )
+                got = len(st.session_state.quiz_questions)
+                want = st.session_state.quiz_length
+                if got < want:
+                    st.warning(
+                        f"Bank only has **{len(bank)}** questions (network/API limits). "
+                        f"Starting **{got}** of {want} requested for {st.session_state.exam_mode}. "
+                        f"Click the build button again later to grow the bank."
+                    )
+                else:
+                    st.success(
+                        f"Bank ready: **{len(bank)}** questions · "
+                        f"**{st.session_state.exam_mode}**: {got} questions starting now."
+                    )
                 st.rerun()
             else:
                 st.error("Bank built but could not start quiz.")

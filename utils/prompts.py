@@ -22,16 +22,23 @@ Answer the question based on the study material above. Use bullet points or shor
 """
 
 
-def summary_prompt(context: str) -> str:
-    return f"""Study material:
+def summary_prompt(context: str, source_label: str = "") -> str:
+    label = f" (from: {source_label})" if source_label else ""
+    return f"""Study material{label}:
 \"\"\"
 {context}
 \"\"\"
 
-Write a clear, well-structured summary of the key points in this material.
-- Use short paragraphs or bullet points
-- Highlight the most important concepts
-- Keep it useful for quick revision
+Write a DETAILED study summary a student can actually revise from before an exam.
+
+Requirements:
+- Explain ideas clearly, not just list titles
+- Use short paragraphs AND bullet points where helpful
+- Cover definitions, why they matter, and concrete examples from the material
+- Include important terms, flows, roles, and steps that appear in the text
+- If the material has architecture/API/Git steps, explain them in order
+- Aim for depth like revision notes (not a 4-line outline)
+- Do not invent facts that are not in the material
 """
 
 
