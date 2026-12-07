@@ -7,6 +7,7 @@ import streamlit as st
 import json
 import random
 import re
+import time
 from utils.pdf_loader import extract_text_from_pdf, truncate_text, chunk_text
 from utils.llm import ask_llm
 from utils.prompts import SYSTEM, qa_prompt, summary_prompt, quiz_bank_prompt
@@ -38,11 +39,15 @@ defaults = {
     "quiz_questions": [],
     "quiz_index": 0,
     "quiz_score": 0,
-    "quiz_answers": [],
+    "quiz_answers": [],          # final (selected, correct) pairs after submit
+    "quiz_user_answers": [],     # working answers while taking exam (None or 0-3)
     "quiz_active": False,
     "quiz_finished": False,
     "exam_mode": "Mid-semester",  # or "Final exam"
     "quiz_length": 30,
+    "quiz_deadline": None,       # unix timestamp when timer ends
+    "quiz_duration_sec": 15 * 60,
+    "quiz_timed_out": False,
     "_last_pdf_ids": [],
 }
 for k, v in defaults.items():
@@ -193,6 +198,12 @@ def parse_question_bank(raw: str) -> list:
     return unique
 
 
+def _duration_for_mode(mode: str | None = None) -> int:
+    """Mid-semester = 15 min, Final exam = 30 min."""
+    m = mode if mode is not None else st.session_state.exam_mode
+    return 15 * 60 if m == "Mid-semester" else 30 * 60
+
+
 def start_new_quiz(length: int | None = None):
     bank = st.session_state.question_bank
     if len(bank) < 1:
@@ -205,8 +216,13 @@ def start_new_quiz(length: int | None = None):
     st.session_state.quiz_index = 0
     st.session_state.quiz_score = 0
     st.session_state.quiz_answers = []
+    st.session_state.quiz_user_answers = [None] * count
     st.session_state.quiz_active = True
     st.session_state.quiz_finished = False
+    st.session_state.quiz_timed_out = False
+    duration = _duration_for_mode()
+    st.session_state.quiz_duration_sec = duration
+    st.session_state.quiz_deadline = time.time() + duration
     return True
 
 
@@ -215,8 +231,42 @@ def reset_quiz_state():
     st.session_state.quiz_index = 0
     st.session_state.quiz_score = 0
     st.session_state.quiz_answers = []
+    st.session_state.quiz_user_answers = []
     st.session_state.quiz_active = False
     st.session_state.quiz_finished = False
+    st.session_state.quiz_deadline = None
+    st.session_state.quiz_timed_out = False
+
+
+def grade_quiz(timed_out: bool = False):
+    """Score all user answers and mark quiz finished."""
+    questions = st.session_state.quiz_questions or []
+    user = st.session_state.quiz_user_answers or []
+    # pad if needed
+    while len(user) < len(questions):
+        user.append(None)
+
+    score = 0
+    pairs = []
+    for i, q in enumerate(questions):
+        selected = user[i]
+        correct = q["answer"]
+        if selected is not None and selected == correct:
+            score += 1
+        # store selected as -1 if unanswered for review UI
+        pairs.append((selected if selected is not None else -1, correct))
+
+    st.session_state.quiz_score = score
+    st.session_state.quiz_answers = pairs
+    st.session_state.quiz_finished = True
+    st.session_state.quiz_active = False
+    st.session_state.quiz_timed_out = timed_out
+
+
+def _format_remaining(seconds: float) -> str:
+    s = max(0, int(seconds))
+    m, sec = divmod(s, 60)
+    return f"{m:02d}:{sec:02d}"
 
 
 
@@ -411,13 +461,14 @@ with st.sidebar:
         "Choose quiz type",
         options=["Mid-semester", "Final exam"],
         index=0 if st.session_state.exam_mode == "Mid-semester" else 1,
-        help="Mid-semester: 30 questions · Final exam: 60 questions (from the shared bank)",
+        help="Mid-semester: 30 questions, 15 min · Final exam: 60 questions, 30 min",
     )
     st.session_state.exam_mode = mode
     st.session_state.quiz_length = 30 if mode == "Mid-semester" else 60
+    timer_mins = 15 if mode == "Mid-semester" else 30
     st.caption(
-        f"This run will use **{st.session_state.quiz_length}** random questions "
-        f"from a bank of up to **100** built from all your materials."
+        f"**{st.session_state.quiz_length}** random questions · **{timer_mins} min** timer "
+        f"(auto-submits when time ends) · bank up to **100**."
     )
 
     st.divider()
@@ -550,60 +601,138 @@ if not st.session_state.quiz_active and not st.session_state.quiz_finished:
             else:
                 st.error("Bank built but could not start quiz.")
 
-# Interactive quiz
+# Interactive quiz (Previous / Next / final Submit + timer)
 if st.session_state.quiz_active and not st.session_state.quiz_finished:
     questions = st.session_state.quiz_questions or []
     idx = st.session_state.quiz_index
     total = len(questions)
 
-    st.caption(f"Mode: **{st.session_state.exam_mode}** · Bank size: {len(st.session_state.question_bank)}")
+    # Ensure user_answers list matches question count
+    if len(st.session_state.quiz_user_answers) != total:
+        st.session_state.quiz_user_answers = [None] * total
 
-    if total == 0 or idx >= total:
+    # Timer: auto-submit when time is up
+    deadline = st.session_state.quiz_deadline
+    remaining = (deadline - time.time()) if deadline else 0
+    if deadline and remaining <= 0:
+        grade_quiz(timed_out=True)
+        st.rerun()
+
+    duration_label = "15 min" if st.session_state.exam_mode == "Mid-semester" else "30 min"
+    st.caption(
+        f"Mode: **{st.session_state.exam_mode}** · {duration_label} · "
+        f"Bank size: {len(st.session_state.question_bank)}"
+    )
+
+    if total == 0 or idx >= total or idx < 0:
         st.warning("Quiz has no questions. Generate again.")
         if st.button("Back to main"):
             reset_quiz_state()
             st.rerun()
     else:
+        # Timer display
+        answered_n = sum(1 for a in st.session_state.quiz_user_answers if a is not None)
+        tcol1, tcol2, tcol3 = st.columns(3)
+        with tcol1:
+            st.metric("Time left", _format_remaining(remaining))
+        with tcol2:
+            st.metric("Progress", f"{idx + 1} / {total}")
+        with tcol3:
+            st.metric("Answered", f"{answered_n} / {total}")
+
+        if remaining <= 60:
+            st.warning("⏰ Less than 1 minute left — exam will auto-submit when time runs out.")
+        elif remaining <= 180:
+            st.info("⏰ Under 3 minutes remaining.")
+
+        st.progress((idx + 1) / total if total else 0)
+
         q = questions[idx]
         st.subheader(f"Question {idx + 1} of {total}")
-        st.progress(idx / total)
         st.markdown(f"### {q['question']}")
 
+        # Restore previous selection for this question if any
+        prior = st.session_state.quiz_user_answers[idx]
         choice = st.radio(
             "Select your answer:",
             options=list(range(4)),
             format_func=lambda i: f"{chr(65 + i)}) {q['options'][i]}",
             key=f"quiz_q_{idx}",
-            index=None,
+            index=prior if prior is not None else None,
         )
 
-        submitted = st.button(
-            "Submit Answer",
-            type="primary",
-            disabled=choice is None,
-            key=f"submit_{idx}",
-        )
+        # Save choice as user moves (radio change on interaction)
+        if choice is not None:
+            st.session_state.quiz_user_answers[idx] = choice
 
-        if submitted and choice is not None:
-            correct = choice == q["answer"]
-            st.session_state.quiz_answers.append((choice, q["answer"]))
-            if correct:
-                st.session_state.quiz_score += 1
-                st.success(f"✅ Correct! {q['explanation']}")
-            else:
-                letter = chr(65 + q["answer"])
-                st.error(
-                    f"❌ Incorrect. Correct: **{letter}) {q['options'][q['answer']]}**"
-                )
-                if q["explanation"]:
-                    st.info(q["explanation"])
+        nav1, nav2, nav3 = st.columns([1, 1, 1])
+        with nav1:
+            prev_clicked = st.button(
+                "← Previous",
+                use_container_width=True,
+                disabled=(idx <= 0),
+                key=f"prev_{idx}",
+            )
+        with nav2:
+            # Next on all but last; on last question still allow Next to stay / review
+            next_clicked = st.button(
+                "Next →",
+                use_container_width=True,
+                type="primary",
+                disabled=(idx >= total - 1),
+                key=f"next_{idx}",
+            )
+        with nav3:
+            submit_clicked = st.button(
+                "✅ Submit exam",
+                use_container_width=True,
+                key="final_submit",
+            )
 
-            if idx + 1 < total:
-                st.session_state.quiz_index += 1
-            else:
-                st.session_state.quiz_finished = True
-                st.session_state.quiz_active = False
+        if prev_clicked:
+            if choice is not None:
+                st.session_state.quiz_user_answers[idx] = choice
+            st.session_state.quiz_index = max(0, idx - 1)
             st.rerun()
+
+        if next_clicked:
+            if choice is not None:
+                st.session_state.quiz_user_answers[idx] = choice
+            st.session_state.quiz_index = min(total - 1, idx + 1)
+            st.rerun()
+
+        if submit_clicked:
+            if choice is not None:
+                st.session_state.quiz_user_answers[idx] = choice
+            unanswered = sum(1 for a in st.session_state.quiz_user_answers if a is None)
+            if unanswered > 0:
+                st.session_state["_confirm_submit"] = True
+            else:
+                grade_quiz(timed_out=False)
+                st.rerun()
+
+        # Confirm if some questions unanswered
+        if st.session_state.get("_confirm_submit"):
+            unanswered = sum(1 for a in st.session_state.quiz_user_answers if a is None)
+            st.warning(
+                f"You still have **{unanswered}** unanswered question(s). "
+                "Unanswered will be marked wrong. Submit anyway?"
+            )
+            c_yes, c_no = st.columns(2)
+            with c_yes:
+                if st.button("Yes, submit now", type="primary", key="confirm_yes"):
+                    st.session_state["_confirm_submit"] = False
+                    grade_quiz(timed_out=False)
+                    st.rerun()
+            with c_no:
+                if st.button("Keep answering", key="confirm_no"):
+                    st.session_state["_confirm_submit"] = False
+                    st.rerun()
+
+        st.caption(
+            "Use **Previous** / **Next** to move between questions. "
+            "Click **Submit exam** when finished (or when the timer ends)."
+        )
 
 # Results
 if st.session_state.quiz_finished:
@@ -612,6 +741,8 @@ if st.session_state.quiz_finished:
     pct = int((score / total) * 100) if total else 0
 
     st.subheader(f"Results — {st.session_state.exam_mode}")
+    if st.session_state.get("quiz_timed_out"):
+        st.warning("⏰ Time ran out — your exam was submitted automatically.")
     st.metric("Score", f"{score} / {total} ({pct}%)")
 
     if pct >= 80:
@@ -621,14 +752,21 @@ if st.session_state.quiz_finished:
     else:
         st.warning("Keep studying — use summary and Q&A on weak areas.")
 
-    with st.expander("Review your answers"):
+    with st.expander("Review your answers", expanded=True):
         for i, (selected, correct) in enumerate(st.session_state.quiz_answers):
             q = st.session_state.quiz_questions[i]
-            mark = "✅" if selected == correct else "❌"
-            st.markdown(f"**{i + 1}. {q['question']}** {mark}")
-            st.caption(f"Your answer: {chr(65 + selected)}) {q['options'][selected]}")
-            if selected != correct:
+            if selected == -1:
+                mark = "⬜"
+                st.markdown(f"**{i + 1}. {q['question']}** {mark} *(unanswered)*")
                 st.caption(f"Correct: {chr(65 + correct)}) {q['options'][correct]}")
+            else:
+                mark = "✅" if selected == correct else "❌"
+                st.markdown(f"**{i + 1}. {q['question']}** {mark}")
+                st.caption(f"Your answer: {chr(65 + selected)}) {q['options'][selected]}")
+                if selected != correct:
+                    st.caption(f"Correct: {chr(65 + correct)}) {q['options'][correct]}")
+            if q.get("explanation"):
+                st.caption(f"Explanation: {q['explanation']}")
             st.divider()
 
     c1, c2, c3 = st.columns(3)

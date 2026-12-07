@@ -38,7 +38,7 @@ def _call_groq_once(prompt: str, system: str = "") -> Optional[str]:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
     resp = client.chat.completions.create(
-        model="openai/gpt-oss-120b",
+        model="openai/gpt-oss-20b",
         messages=messages,
         temperature=0.4,
         max_tokens=3000,
